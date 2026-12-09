@@ -54,6 +54,7 @@ CREATE TABLE devices (
     os_version            VARCHAR(20),
     push_token            TEXT,
     status                device_status NOT NULL DEFAULT 'PENDING_VERIFICATION',
+    attestation_key       TEXT,                           -- device public key, registered server-side at pairing
     activated_at          TIMESTAMPTZ,
     new_device_cap_until  TIMESTAMPTZ,            -- 24h window: ₦20,000 cap applies while set
     revoked_at            TIMESTAMPTZ,

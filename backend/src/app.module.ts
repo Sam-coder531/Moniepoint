@@ -10,6 +10,7 @@ import { TransferOrchestrator, PAYMENT_ADAPTER } from './transfers/transfer-orch
 import { TsqWorker } from './transfers/tsq.worker';
 import { KycService } from './kyc/kyc.service';
 import { DeviceService, DeviceBindingGuard, SensitiveActionGuard } from './devices/device.service';
+import { VerificationService } from './auth/verification.service';
 import { DepositGuardService } from './compliance/deposit-guard.service';
 import {
   MonnifyWebhookController,
@@ -83,6 +84,7 @@ const paymentAdapterProvider = {
     TransferOrchestrator,
     TsqWorker,
     KycService,
+    VerificationService,
     DeviceService,
     DeviceBindingGuard,
     SensitiveActionGuard,

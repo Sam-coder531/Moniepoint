@@ -29,6 +29,8 @@ import {
   ValidationError,
 } from '../common/errors';
 import { Kobo, kobo, addKobo, ZERO } from '../common/money';
+import { deterministicUuid } from '../common/uuid';
+import { createHash } from 'crypto';
 import {
   evaluateCashWithdrawal,
   evaluateNewDeviceCap,
@@ -127,6 +129,19 @@ export class TransferOrchestrator {
       throw new ValidationError(match.message, match.details);
     }
 
+    // Persist the authoritative bank-record name captured at transfer time
+    // (audit record + FK for the transfers row).
+    const nameEnquiryId = await this.db.withTransaction(async (tx) => {
+      const inserted = await tx.query<{ id: string }>(
+        `INSERT INTO name_enquiries
+           (user_id, account_number, bank_code, account_name_returned, provider_reference, is_verified_match)
+         VALUES ($1, $2, $3, $4, $5, true)
+         RETURNING id`,
+        [cmd.userId, cmd.destinationAccountNumber, cmd.destinationBankCode, enquiry.accountName, enquiry.sessionRef],
+      );
+      return inserted.rows[0].id;
+    });
+
     // ── 6: debit journal (locked, idempotent, atomic) ──────────────────────
     const posted = await this.db.withTransaction(async (tx) => {
       const wallet = await this.ledger.getWalletForUpdate(tx, cmd.walletId);
@@ -162,10 +177,7 @@ export class TransferOrchestrator {
            (reference, idempotency_key, user_id, business_id, wallet_id, source_ledger_tx_id,
             channel, amount_kobo, fee_kobo, destination_account_number, destination_bank_code,
             destination_account_name, name_enquiry_id, beneficiary_id, status)
-         VALUES ($1,$2,$3,$4,$5,$6,'MONNIFY',$7,$8,$9,$10,$11,
-                 (SELECT id FROM name_enquiries WHERE user_id = $3 AND account_number = $9
-                    ORDER BY created_at DESC LIMIT 1),
-                 $12, 'PROCESSING')
+         VALUES ($1,$2,$3,$4,$5,$6,'MONNIFY',$7,$8,$9,$10,$11,$12,$13,'PROCESSING')
          RETURNING id`,
         [
           reference,
@@ -179,6 +191,7 @@ export class TransferOrchestrator {
           cmd.destinationAccountNumber,
           cmd.destinationBankCode,
           cmd.destinationAccountName,
+          nameEnquiryId,
           cmd.beneficiaryId ?? null,
         ],
       );
@@ -241,7 +254,7 @@ export class TransferOrchestrator {
         const reversal = await this.ledger.postCompensatingReversal(
           tx,
           journalTxId,
-          `${reference}-rvsl`,
+          deterministicUuid(`rvsl:${reference}`),
           err.message,
         );
         await tx.query(
@@ -252,7 +265,9 @@ export class TransferOrchestrator {
         await tx.query(
           `INSERT INTO disbursements (transfer_id, provider, amount_kobo, destination_account_number,
               destination_bank_code, destination_account_name, status, provider_response)
-           VALUES ($1, $2, 0, '', '', '', 'FAILED', $3)`,
+           SELECT id, $2, amount_kobo, destination_account_number, destination_bank_code,
+                  destination_account_name, 'FAILED', $3
+             FROM transfers WHERE id = $1`,
           [transferId, this.adapter.name, JSON.stringify({ error: err.message, providerCode: err.providerCode })],
         );
       });
@@ -289,7 +304,7 @@ export class TransferOrchestrator {
       const amount = kobo(BigInt(entries.rows[0]?.amount_kobo ?? '0'));
       if (amount > ZERO) {
         await this.ledger.postJournalInTx(tx, {
-          idempotencyKey: `${transferId}-settle`,
+          idempotencyKey: deterministicUuid(`settle:${transferId}`),
           reference: `SETTLE-${transferId.slice(0, 8)}`,
           kind: 'TRANSFER_OUT',
           narration: 'disbursement settled — release suspense',
@@ -458,7 +473,9 @@ export class TransferOrchestrator {
   }
 
   private async registerIdempotency(cmd: TransferCommand): Promise<TransferResult | null> {
-    const requestHash = `${cmd.walletId}:${cmd.amountKobo}:${cmd.destinationAccountNumber}:${cmd.destinationBankCode}`;
+    const requestHash = createHash('sha256')
+      .update(`${cmd.walletId}:${cmd.amountKobo}:${cmd.destinationAccountNumber}:${cmd.destinationBankCode}`)
+      .digest('hex');
     return this.db.withTransaction(async (tx) => {
       const inserted = await tx.query<{ id: string }>(
         `INSERT INTO api_idempotency_keys (idempotency_key, user_id, endpoint, request_hash, state)

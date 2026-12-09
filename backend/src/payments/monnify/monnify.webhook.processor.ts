@@ -11,6 +11,7 @@ import type { Job } from 'bullmq';
 import { LedgerService } from '../../ledger/ledger.service';
 import type { Tx } from '../../ledger/ledger.types';
 import { kobo } from '../../common/money';
+import { deterministicUuid } from '../../common/uuid';
 import { evaluateInboundDeposit, type KycTier } from '../../compliance/limits.policy';
 
 export interface WebhookJobData {
@@ -165,7 +166,7 @@ export class MonnifyWebhookWorker {
         : 'held in suspense — tier balance cap exceeded, tier-upgrade prompt sent';
 
       await this.ledger.postJournalInTx(tx, {
-        idempotencyKey: this.uuidFromReference(`collection:${txn.reference}`),
+        idempotencyKey: deterministicUuid(`collection:${txn.reference}`),
         reference: `DEP-${txn.reference}`,
         kind: 'DEPOSIT',
         narration: `Collection via ${txn.destinationBankName ?? 'virtual account'} ${txn.destinationAccountNumber ?? ''}`,
@@ -219,7 +220,7 @@ export class MonnifyWebhookWorker {
       const reversal = await this.ledger.postCompensatingReversal(
         tx,
         t.rows[0].source_ledger_tx_id,
-        this.uuidFromReference(`reversal:${ref}`),
+        deterministicUuid(`reversal:${ref}`),
         'provider reported FAILED_DISBURSEMENT',
       );
       await tx.query(
@@ -229,18 +230,5 @@ export class MonnifyWebhookWorker {
         [t.rows[0].id, reversal.transactionId],
       );
     });
-  }
-
-  /** Deterministic UUID (v5-style) from a reference string — stable idempotency. */
-  private uuidFromReference(ref: string): string {
-    let h1 = 0x811c9dc5;
-    let h2 = 0x01000193;
-    for (let i = 0; i < ref.length; i++) {
-      h1 = Math.imul(h1 ^ ref.charCodeAt(i), 0x01000193) >>> 0;
-      h2 = Math.imul(h2 + ref.charCodeAt(i), 0x85ebca6b) >>> 0;
-    }
-    const hex = (n: number) => n.toString(16).padStart(8, '0');
-    const s = hex(h1) + hex(h2) + hex(h1 ^ h2) + hex(~(h1 + h2) >>> 0);
-    return `${s.slice(0, 8)}-${s.slice(8, 12)}-4${s.slice(13, 16)}-a${s.slice(17, 20)}-${s.slice(20, 32)}`;
   }
 }

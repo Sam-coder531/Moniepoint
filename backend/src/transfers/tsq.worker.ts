@@ -15,6 +15,7 @@ import type { DbClient, Tx } from '../ledger/ledger.types';
 import type { PaymentRailAdapter } from '../payments/payment-rail.adapter';
 import { PAYMENT_ADAPTER } from './transfer-orchestrator.service';
 import { TransferOrchestrator } from './transfer-orchestrator.service';
+import { deterministicUuid } from '../common/uuid';
 
 export interface TsqJobData {
   transferId: string;
@@ -65,7 +66,7 @@ export class TsqWorker {
         const reversal = await this.ledger.postCompensatingReversal(
           tx,
           row.source_ledger_tx_id ?? '',
-          `${row.reference}-tsq-rvsl`,
+          deterministicUuid(`tsq-rvsl:${row.reference}`),
           result.failureReason ?? 'TSQ reported FAILED',
         );
         await tx.query(

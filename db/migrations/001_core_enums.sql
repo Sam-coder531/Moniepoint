@@ -8,6 +8,7 @@ BEGIN;
 
 CREATE EXTENSION IF NOT EXISTS pgcrypto;      -- gen_random_uuid(), digest()
 CREATE EXTENSION IF NOT EXISTS citext;        -- case-insensitive emails/usernames
+CREATE EXTENSION IF NOT EXISTS btree_gist;    -- EXCLUDE constraints with = on enum/text + range overlap
 
 -- ---------------------------------------------------------------------------
 -- Shared enums

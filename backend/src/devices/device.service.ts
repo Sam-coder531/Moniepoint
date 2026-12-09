@@ -16,21 +16,28 @@ import { DB_CLIENT } from '../ledger/ledger.service';
 import { AppError, DeviceBindingError, ValidationError } from '../common/errors';
 import { NEW_DEVICE_CAP_WINDOW_MS, evaluateNewDeviceCap, type LimitDecision } from '../compliance/limits.policy';
 import { kobo, Kobo, ZERO } from '../common/money';
+import { VerificationService, type BiometricAssertion } from '../auth/verification.service';
 
 export interface DevicePairingProof {
+  /** Real credentials — verified SERVER-SIDE. Client-supplied boolean flags are never trusted. */
   otpCode: string;
-  biometricVerified: boolean;
-  transactionPinVerified: boolean;
+  transactionPin: string;
+  biometricAssertion: BiometricAssertion;
+  attestationPublicKey: string; // trust root registered during this pairing
 }
 
 @Injectable()
 export class DeviceService {
   private readonly logger = new Logger(DeviceService.name);
 
-  constructor(@Inject(DB_CLIENT) private readonly db: DbClient) {}
+  constructor(
+    @Inject(DB_CLIENT) private readonly db: DbClient,
+    private readonly verification: VerificationService,
+  ) {}
 
   /**
-   * Pair + activate a new device. Requires OTP + biometric + PIN proof.
+   * Pair + activate a new device. Requires OTP + biometric + PIN — all three
+   * verified SERVER-SIDE via VerificationService (no client-supplied flags).
    * Side effects (in one transaction):
    *   - previous ACTIVE device → REVOKED, its sessions INVALIDATED
    *     (reason NEW_DEVICE_ACTIVATED)
@@ -41,15 +48,10 @@ export class DeviceService {
     deviceId: string,
     proof: DevicePairingProof,
   ): Promise<{ deviceId: string; capUntil: string }> {
-    if (!proof.biometricVerified) {
-      throw new DeviceBindingError('Biometric verification required to pair a new device');
-    }
-    if (!proof.transactionPinVerified) {
-      throw new DeviceBindingError('Transaction PIN required to pair a new device');
-    }
-    if (!proof.otpCode) {
-      throw new DeviceBindingError('MFA OTP required to pair a new device');
-    }
+    const pinOk = await this.verification.verifyTransactionPin(userId, proof.transactionPin);
+    if (!pinOk) throw new DeviceBindingError('Transaction PIN verification failed');
+    const bioOk = await this.verification.verifyBiometricAssertion(userId, proof.biometricAssertion);
+    if (!bioOk) throw new DeviceBindingError('Biometric assertion verification failed');
 
     return this.db.withTransaction(async (tx) => {
       // Verify + consume the OTP (single-use).
@@ -79,10 +81,11 @@ export class DeviceService {
       const capUntil = new Date(Date.now() + NEW_DEVICE_CAP_WINDOW_MS).toISOString();
       const updated = await tx.query<{ id: string }>(
         `UPDATE devices
-            SET status = 'ACTIVE', activated_at = now(), new_device_cap_until = $3
+            SET status = 'ACTIVE', activated_at = now(), new_device_cap_until = $3,
+                attestation_key = $4
           WHERE id = $1 AND user_id = $2 AND status <> 'REVOKED'
           RETURNING id`,
-        [deviceId, userId, capUntil],
+        [deviceId, userId, capUntil, proof.attestationPublicKey],
       );
       if (updated.rows.length === 0) {
         throw new ValidationError('Device not found or already revoked');
@@ -169,20 +172,39 @@ export class DeviceBindingGuard implements CanActivate {
 }
 
 /**
- * SensitiveActionGuard — transaction PIN + MFA OTP required for device pairing,
- * limit increases, password resets (CBN May-2026 mandate).
+ * SensitiveActionGuard — device pairing, limit increases, and password resets
+ * require transaction PIN + MFA OTP + biometric (CBN May-2026 mandate).
+ *
+ * SECURITY: clients submit CREDENTIALS (PIN, OTP code, signed biometric
+ * assertion) which are verified SERVER-SIDE by VerificationService. The former
+ * design accepted client-supplied "verified" boolean headers — that was
+ * spoofable and is gone; a tampered or replayed credential fails here.
  */
 @GuardInjectable()
 export class SensitiveActionGuard implements CanActivate {
-  canActivate(ctx: ExecutionContext): boolean {
+  constructor(private readonly verification: VerificationService) {}
+
+  async canActivate(ctx: ExecutionContext): Promise<boolean> {
     const req = ctx.switchToHttp().getRequest<AuthenticatedRequest>();
-    const pinOk = req.headers['x-tx-pin-verified'] === 'true';
-    const otpOk = req.headers['x-mfa-verified'] === 'true';
-    const bioOk = req.headers['x-biometric-verified'] === 'true';
+    const pin = req.headers['x-tx-pin'] ?? '';
+    const otpCode = req.headers['x-mfa-code'] ?? '';
+    const assertionRaw = req.headers['x-biometric-assertion'] ?? '';
+
+    let assertion: BiometricAssertion;
+    try {
+      assertion = JSON.parse(assertionRaw) as BiometricAssertion;
+    } catch {
+      throw new AppError('MFA_REQUIRED', 'Malformed biometric assertion', 403);
+    }
+
+    const pinOk = await this.verification.verifyTransactionPin(req.user.id, pin);
+    const otpOk = await this.verification.verifyOtp(req.user.id, 'TX_AUTH', otpCode);
+    const bioOk = await this.verification.verifyBiometricAssertion(req.user.id, assertion);
+
     if (!pinOk || !otpOk || !bioOk) {
       throw new AppError(
         'MFA_REQUIRED',
-        'Sensitive action requires transaction PIN + MFA OTP + biometric verification',
+        'Sensitive action requires valid transaction PIN + MFA OTP + biometric assertion',
         403,
       );
     }

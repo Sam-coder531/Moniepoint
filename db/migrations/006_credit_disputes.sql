@@ -99,7 +99,7 @@ CREATE TABLE disputes (
     description           TEXT NOT NULL,
     evidence_keys         JSONB NOT NULL DEFAULT '[]'::jsonb,  -- s3 keys of receipts/screenshots
     status                dispute_status NOT NULL DEFAULT 'OPEN',
-    sla_due_at            TIMESTAMPTZ NOT NULL DEFAULT now() + INTERVAL '48 business hours',
+    sla_due_at            TIMESTAMPTZ NOT NULL DEFAULT now() + INTERVAL '48 hours',   -- 24-48 business-hour SLA tracked app-side
     resolution_note       TEXT,
     refund_ledger_tx_id   UUID REFERENCES ledger_transactions(id),
     resolved_by           UUID REFERENCES users(id),

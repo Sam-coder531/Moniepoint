@@ -187,7 +187,7 @@ CREATE TABLE api_idempotency_keys (
     idempotency_key  UUID NOT NULL,
     user_id          UUID NOT NULL REFERENCES users(id),
     endpoint         VARCHAR(120) NOT NULL,
-    request_hash     CHAR(64) NOT NULL,               -- sha256 of canonical request body
+    request_hash     VARCHAR(64) NOT NULL,               -- sha256 of canonical request body (never CHAR: blank-padding breaks equality)
     response_status  SMALLINT,
     response_body    JSONB,
     state            VARCHAR(20) NOT NULL DEFAULT 'IN_PROGRESS', -- IN_PROGRESS | COMPLETED | FAILED
