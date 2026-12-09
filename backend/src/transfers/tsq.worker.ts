@@ -15,7 +15,6 @@ import type { DbClient, Tx } from '../ledger/ledger.types';
 import type { PaymentRailAdapter } from '../payments/payment-rail.adapter';
 import { PAYMENT_ADAPTER } from './transfer-orchestrator.service';
 import { TransferOrchestrator } from './transfer-orchestrator.service';
-import { kobo, ZERO } from '../common/money';
 
 export interface TsqJobData {
   transferId: string;
@@ -36,7 +35,7 @@ export class TsqWorker {
     @Inject('DB_CLIENT') private readonly db: DbClient,
     @Inject(PAYMENT_ADAPTER) private readonly adapter: PaymentRailAdapter,
     @Inject('TSQ_SCHEDULER') private readonly scheduler: {
-      schedule(transferId: string, providerReference: string, attempt: number): Promise<void>;
+      schedule(transferId: string, providerReference: string, attempt: number, delaySeconds: number): Promise<void>;
     },
   ) {}
 
@@ -94,7 +93,6 @@ export class TsqWorker {
     }
 
     const delaySec = BACKOFF_SECONDS[Math.min(attempt, BACKOFF_SECONDS.length - 1)];
-    await this.scheduler.schedule(transferId, providerReference, attempt + 1);
-    void delaySec; // scheduler applies the backoff
+    await this.scheduler.schedule(transferId, providerReference, attempt + 1, delaySec);
   }
 }

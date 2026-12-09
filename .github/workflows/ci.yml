@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  backend:
+    name: Backend — typecheck & tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+
+  sql:
+    name: SQL migrations — parse & invariants
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Validate all migrations parse with the real PostgreSQL parser
+        run: |
+          pip install pglast
+          python - <<'EOF'
+          import glob, sys
+          import pglast
+
+          failed = False
+          for f in sorted(glob.glob('db/**/*.sql', recursive=True)):
+              try:
+                  pglast.parse_sql(open(f).read())
+                  print(f'OK   {f}')
+              except Exception as e:
+                  failed = True
+                  print(f'FAIL {f}: {e}')
+          sys.exit(1 if failed else 0)
+          EOF
+      - name: Assert money columns are integer kobo (no FLOAT/DOUBLE/REAL)
+        run: |
+          # Check executable SQL only (skip "--" comment lines)
+          if grep -rn -iE '\b(float|double precision|real)\b' db/ | grep -vE '^[^:]+:[0-9]+:[[:space:]]*--' ; then
+            echo 'Floating-point type detected in schema SQL — money must be BIGINT kobo' >&2
+            exit 1
+          fi
+          echo 'OK — no floating-point money types'

@@ -25,7 +25,7 @@ INSERT INTO reward_rules (kind, code, config) VALUES
      '{"type":"PERCENT","value_bps":200,"cap_kobo":20000,"qualifying":{"category":"AIRTIME"}}'),
     ('DINING_CASHBACK', 'DINING_PCT_5',
      '{"type":"PERCENT","value_bps":500,"cap_kobo":100000,"qualifying":{"merchant_category":"DINING","channel":"POS"}}'),
-    ('HONEyMOON_BONUS', 'NEW_USER_90D',
+    ('HONEYMOON_BONUS', 'NEW_USER_90D',
      '{"type":"PERCENT","value_bps":100,"cap_kobo":100000,"qualifying":{"account_age_days":90}}'),
     ('REFERRAL_REWARD', 'REFERRAL_TIERED',
      '{"type":"TIERED","milestones":[{"qualifying_tx_count":5,"value_kobo":50000},{"qualifying_tx_count":20,"value_kobo":250000}]}')
