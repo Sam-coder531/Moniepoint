@@ -180,6 +180,7 @@ export class MonnifyAdapter implements PaymentRailAdapter {
 /**
  * Deterministic sandbox mock for BVN/NIN verification (Sandbox only).
  * Matches are computed from the fixture table — never touches live databases.
+ * FIXTURES are SYNTHETIC test values (repeated digits) — never real identities.
  */
 export class SandboxVerificationMock {
   private static readonly FIXTURES: Record<string, { firstName: string; lastName: string; dob: string }> = {

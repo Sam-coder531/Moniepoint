@@ -7,12 +7,11 @@
  * (that would breach CBN balance caps), never silently eaten.
  */
 
-import { Inject, Injectable, Logger } from '@nestjs/common';
-import type { DbClient, Tx } from '../ledger/ledger.types';
-import { DB_CLIENT } from '../ledger/ledger.service';
+import { Injectable, Logger } from '@nestjs/common';
+import type { Tx } from '../ledger/ledger.types';
 import { LedgerService } from '../ledger/ledger.service';
 import { evaluateInboundDeposit, CBN_DEFAULT_LIMITS, type KycTier, type LimitDecision } from './limits.policy';
-import { kobo, Kobo, ZERO } from '../common/money';
+import { kobo, Kobo } from '../common/money';
 
 export interface InboundDecision {
   decision: LimitDecision;
@@ -25,7 +24,6 @@ export class DepositGuardService {
   private readonly logger = new Logger(DepositGuardService.name);
 
   constructor(
-    @Inject(DB_CLIENT) private readonly db: DbClient,
     private readonly ledger: LedgerService,
   ) {}
 

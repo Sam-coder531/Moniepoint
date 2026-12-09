@@ -4,6 +4,7 @@
  */
 
 import { Module, Global } from '@nestjs/common';
+import { Pool } from 'pg';
 import { LedgerService, DB_CLIENT } from './ledger/ledger.service';
 import { TransferOrchestrator, PAYMENT_ADAPTER } from './transfers/transfer-orchestrator.service';
 import { TsqWorker } from './transfers/tsq.worker';
@@ -28,8 +29,6 @@ const config = loadConfig();
 const dbClientProvider = {
   provide: DB_CLIENT,
   useFactory: (): DbClient => {
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const { Pool } = require('pg');
     const pool = new Pool({ connectionString: config.databaseUrl });
     return {
       async withTransaction<T>(fn: (tx: { query: <R>(sql: string, params?: unknown[]) => Promise<{ rows: R[]; rowCount: number }> }) => Promise<T>): Promise<T> {

@@ -7,10 +7,11 @@
  */
 
 import { Inject, Injectable, Logger } from '@nestjs/common';
-import type { Job, Queue } from 'bullmq';
+import type { Job } from 'bullmq';
 import { LedgerService } from '../../ledger/ledger.service';
 import type { Tx } from '../../ledger/ledger.types';
 import { kobo } from '../../common/money';
+import { evaluateInboundDeposit, type KycTier } from '../../compliance/limits.policy';
 
 export interface WebhookJobData {
   webhookEventId: string;
@@ -117,23 +118,19 @@ export class MonnifyWebhookWorker {
 
     await this.db.withTransaction(async (tx) => {
       // Resolve the wallet by destination virtual account.
-      const va = await tx.query<{ wallet_id: string; user_id: string | null; business_id: string | null }>(
-        `SELECT wallet_id, user_id, business_id FROM virtual_accounts WHERE account_number = $1`,
+      const va = await tx.query<{ wallet_id: string }>(
+        `SELECT wallet_id FROM virtual_accounts WHERE account_number = $1`,
         [txn.destinationAccountNumber ?? ''],
       );
       if (va.rows.length === 0) {
         this.logger.warn(`collection for unknown VA ${txn.destinationAccountNumber} — parking in suspense`);
         return;
       }
-      const wallet = va.rows[0];
-
-      // Deposit-trap protection: TIER_1/2 cumulative balance caps (CBN).
-      const guard = await this.db.withTransaction(async () => null); // marker for DI wiring
-      void guard;
+      const walletId = va.rows[0].wallet_id;
 
       const accounts = await tx.query<{ ledger_account_id: string }>(
         `SELECT ledger_account_id FROM wallets WHERE id = $1`,
-        [wallet.wallet_id],
+        [walletId],
       );
       const sysCash = await tx.query<{ id: string }>(
         `SELECT id FROM ledger_accounts WHERE account_code = 'SYS_CASH_MN'`,
@@ -141,16 +138,31 @@ export class MonnifyWebhookWorker {
       const sysSuspense = await tx.query<{ id: string }>(
         `SELECT id FROM ledger_accounts WHERE account_code = 'SYS_SUSPENSE'`,
       );
-      if (accounts.rows.length === 0 || sysCash.rows.length === 0) return;
+      if (accounts.rows.length === 0 || sysCash.rows.length === 0 || sysSuspense.rows.length === 0) return;
 
-      // Balance-cap check runs BEFORE crediting; overflow parks in suspense
-      // and is returned to the sender (see DepositGuardService in transfers).
-      const w = await tx.query<{ available_balance_kobo: string; status: string }>(
-        `SELECT available_balance_kobo, status FROM wallets WHERE id = $1`,
-        [wallet.wallet_id],
+      // Deposit-trap protection (CBN): a TIER_1/2 credit that would breach the
+      // cumulative balance cap parks in SYS_SUSPENSE with a tier-upgrade prompt
+      // instead of silently crediting — policy shared with limits.policy.ts.
+      const walletRow = await this.ledger.getWalletForUpdate(tx, walletId);
+      const owner = await tx.query<{ user_id: string | null }>(
+        `SELECT user_id FROM wallets WHERE id = $1`,
+        [walletId],
       );
-      void w;
-      void sysSuspense;
+      const kyc = await tx.query<{ tier: KycTier }>(
+        `SELECT tier FROM kyc_profiles WHERE user_id = $1`,
+        [owner.rows[0]?.user_id ?? ''],
+      );
+      const tier: KycTier = kyc.rows[0]?.tier ?? 'TIER_0';
+      const decision = evaluateInboundDeposit({
+        tier,
+        currentBalanceKobo: kobo(BigInt(walletRow.available_balance_kobo)),
+        inboundKobo: amountKobo,
+      });
+
+      const creditAccountId = decision.allowed ? accounts.rows[0].ledger_account_id : sysSuspense.rows[0].id;
+      const creditNarrative = decision.allowed
+        ? 'wallet credit'
+        : 'held in suspense — tier balance cap exceeded, tier-upgrade prompt sent';
 
       await this.ledger.postJournalInTx(tx, {
         idempotencyKey: this.uuidFromReference(`collection:${txn.reference}`),
@@ -159,11 +171,24 @@ export class MonnifyWebhookWorker {
         narration: `Collection via ${txn.destinationBankName ?? 'virtual account'} ${txn.destinationAccountNumber ?? ''}`,
         entries: [
           { accountId: sysCash.rows[0].id, direction: 'DEBIT', amountKobo, narrative: 'cash in' },
-          { accountId: accounts.rows[0].ledger_account_id, direction: 'CREDIT', amountKobo, narrative: 'wallet credit' },
+          { accountId: creditAccountId, direction: 'CREDIT', amountKobo, narrative: creditNarrative },
         ],
         externalRef: txn.reference,
-        metadata: { sourceAccountName: txn.sourceAccountName, provider: 'MONNIFY' },
+        metadata: {
+          sourceAccountName: txn.sourceAccountName,
+          provider: 'MONNIFY',
+          depositTrap: !decision.allowed,
+        },
       });
+
+      if (!decision.allowed) {
+        await tx.query(
+          `INSERT INTO notification_log (user_id, channel, template_code, masked_target, payload)
+           SELECT user_id, 'PUSH', 'TIER_UPGRADE_REQUIRED', 'in-app', $2::jsonb
+             FROM wallets WHERE id = $1`,
+          [walletId, JSON.stringify({ amountKobo: amountKobo.toString(), providerReference: txn.reference })],
+        );
+      }
     });
   }
 

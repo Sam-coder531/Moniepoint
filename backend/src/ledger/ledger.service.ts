@@ -25,7 +25,7 @@ import {
   WalletRow,
 } from './ledger.types';
 import { InsufficientFundsError, ValidationError, AppError } from '../common/errors';
-import { Kobo, kobo, ZERO } from '../common/money';
+import { Kobo, kobo } from '../common/money';
 
 export const DB_CLIENT = 'DB_CLIENT';
 
@@ -62,7 +62,7 @@ export class LedgerService {
         input.reference,
         input.kind,
         input.narration,
-        (this.totalDebits(input.entries) as bigint).toString(),
+        this.totalDebits(input.entries).toString(),
         input.externalRef ?? null,
         JSON.stringify(input.metadata ?? {}),
       ],
@@ -125,6 +125,13 @@ export class LedgerService {
       const ledger = BigInt(d.wallet.ledger_balance_kobo) + d.ledgerDelta;
       if (avail < 0n) {
         throw new InsufficientFundsError(BigInt(d.wallet.available_balance_kobo), -d.availableDelta);
+      }
+      if (ledger < 0n) {
+        throw new AppError(
+          'NEGATIVE_BALANCE',
+          `Ledger balance would go negative for wallet ${d.wallet.id}`,
+          500,
+        );
       }
     }
 

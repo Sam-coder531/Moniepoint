@@ -92,12 +92,25 @@ export class TransferOrchestrator {
   ) {}
 
   async initiate(cmd: TransferCommand): Promise<TransferResult> {
+    try {
+      const result = await this.run(cmd);
+      await this.finalizeIdempotency(cmd, result);
+      return result;
+    } catch (err) {
+      // Release the in-progress key so a retry can re-attempt safely — the
+      // ledger-level idempotency key guarantees any money moves exactly once.
+      await this.releaseIdempotency(cmd).catch(() => undefined);
+      throw err;
+    }
+  }
+
+  private async run(cmd: TransferCommand): Promise<TransferResult> {
     const fee = cmd.feeKobo ?? ZERO;
     const totalDebit = addKobo(cmd.amountKobo, fee);
     const reference = this.newReference();
 
     // ── API-edge idempotency: replay-safe, conflict-safe ────────────────────
-    const replay = await this.registerIdempotency(cmd, reference);
+    const replay = await this.registerIdempotency(cmd);
     if (replay) return replay;
 
     // ── 1–4: regulatory gates ──────────────────────────────────────────────
@@ -420,7 +433,31 @@ export class TransferOrchestrator {
   // Helpers
   // ─────────────────────────────────────────────────────────────────────────
 
-  private async registerIdempotency(cmd: TransferCommand, reference: string): Promise<TransferResult | null> {
+  /** Persist the terminal result so later retries REPLAY it instead of colliding. */
+  private async finalizeIdempotency(cmd: TransferCommand, result: TransferResult): Promise<void> {
+    await this.db.withTransaction(async (tx) => {
+      await tx.query(
+        `UPDATE api_idempotency_keys
+            SET state = 'COMPLETED', response_status = 201, response_body = $3, completed_at = now()
+          WHERE user_id = $1 AND endpoint = 'transfers.initiate' AND idempotency_key = $2`,
+        [cmd.userId, cmd.idempotencyKey, JSON.stringify(result)],
+      );
+    });
+  }
+
+  /** Drop a stuck IN_PROGRESS key after an error so the client may retry. */
+  private async releaseIdempotency(cmd: TransferCommand): Promise<void> {
+    await this.db.withTransaction(async (tx) => {
+      await tx.query(
+        `DELETE FROM api_idempotency_keys
+          WHERE user_id = $1 AND endpoint = 'transfers.initiate' AND idempotency_key = $2
+            AND state = 'IN_PROGRESS'`,
+        [cmd.userId, cmd.idempotencyKey],
+      );
+    });
+  }
+
+  private async registerIdempotency(cmd: TransferCommand): Promise<TransferResult | null> {
     const requestHash = `${cmd.walletId}:${cmd.amountKobo}:${cmd.destinationAccountNumber}:${cmd.destinationBankCode}`;
     return this.db.withTransaction(async (tx) => {
       const inserted = await tx.query<{ id: string }>(
