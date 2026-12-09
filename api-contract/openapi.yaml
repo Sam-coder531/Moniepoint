@@ -1,0 +1,858 @@
+openapi: 3.1.0
+info:
+  title: Dual-Mode Fintech Platform API (Nigeria)
+  version: 1.0.0
+  description: |
+    Personal + Business banking, POS/agent operations, bills, savings, and
+    cashflow-backed credit. Regulatory invariants:
+      - all money is integer kobo (amountKobo fields are decimal strings)
+      - every financial endpoint REQUIRES an `Idempotency-Key` (UUID) header
+      - transfers require a prior name-enquiry whose account name matches
+servers:
+  - url: https://api.example.ng/api/v1
+tags:
+  - { name: Auth, description: Registration, OTP, login, device pairing }
+  - { name: KYC, description: CBN 3-tier verification }
+  - { name: Wallets, description: Balances, transfers, receipts }
+  - { name: Bills, description: Airtime, data, electricity, cable }
+  - { name: Savings, description: Goal vaults, auto-save }
+  - { name: Cards, description: Card lifecycle & channel controls }
+  - { name: Business, description: Business banking & RBAC }
+  - { name: POS, description: Terminals, push checkout, agent ops }
+  - { name: Loans, description: Working capital credit }
+  - { name: Disputes, description: Disputes & chargebacks }
+
+paths:
+  /auth/register:
+    post:
+      tags: [Auth]
+      summary: Start onboarding (step 1: email + phone → OTP)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RegisterRequest' }
+      responses:
+        '202': { description: OTP sent to email and phone }
+
+  /auth/verify-otp:
+    post:
+      tags: [Auth]
+      summary: Verify OTP (step 1 complete)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/VerifyOtpRequest' }
+      responses:
+        '200': { description: Verified; returns onboarding session token }
+
+  /auth/credentials:
+    post:
+      tags: [Auth]
+      summary: Set username, password, transaction PIN (step 2)
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SetCredentialsRequest' }
+      responses:
+        '201': { description: Credentials set }
+
+  /auth/login:
+    post:
+      tags: [Auth]
+      summary: Login (binds to a single ACTIVE device)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LoginRequest' }
+      responses:
+        '200':
+          description: Tokens + device binding state
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LoginResponse' }
+        '403': { description: DEVICE_BINDING_VIOLATION — device is not the active device }
+
+  /auth/devices/{deviceId}/activate:
+    post:
+      tags: [Auth]
+      summary: Pair a new device (CBN May 2026 — OTP + biometric + PIN required)
+      description: |
+        Invalidates the previous device session. Enforces the 24-hour ₦20,000
+        new-device transaction cap from activation.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: deviceId, in: path, required: true, schema: { type: string } }
+        - { name: X-Device-Fingerprint, in: header, required: true, schema: { type: string } }
+        - { name: X-Tx-Pin-Verified, in: header, required: true, schema: { type: string, enum: ['true'] } }
+        - { name: X-MFA-Verified, in: header, required: true, schema: { type: string, enum: ['true'] } }
+        - { name: X-Biometric-Verified, in: header, required: true, schema: { type: string, enum: ['true'] } }
+      responses:
+        '201':
+          description: Device activated; returns 24h cap window
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  deviceId: { type: string }
+                  capUntil: { type: string, format: date-time }
+        '403': { description: MFA_REQUIRED / DEVICE_BINDING_VIOLATION }
+
+  /kyc/upgrades:
+    post:
+      tags: [KYC]
+      summary: Submit KYC evidence for a tier upgrade (step 3)
+      description: BVN/NIN are verified electronically (never self-declared). TIER_3 needs dual approval.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/KycUpgradeRequest' }
+      responses:
+        '201': { description: Upgrade request recorded }
+        '422': { description: KYC_EVIDENCE_MISSING / KYC_NAME_DOB_MISMATCH / KYC_UNDERAGE }
+
+  /kyc/status:
+    get:
+      tags: [KYC]
+      summary: Tier, limits, and remaining headroom for the dashboard badge
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Current KYC state
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/KycStatusResponse' }
+
+  /wallets:
+    get:
+      tags: [Wallets]
+      summary: List wallets with balances (privacy toggle applied client-side)
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Wallets
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/WalletResponse' }
+
+  /transfers/name-enquiry:
+    post:
+      tags: [Wallets]
+      summary: MANDATORY before every transfer — returns bank-record account name
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/NameEnquiryRequestDto' }
+      responses:
+        '200':
+          description: Account name from bank records
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/NameEnquiryResponse' }
+
+  /transfers:
+    post:
+      tags: [Wallets]
+      summary: Initiate a transfer (tier limits + device cap + name-match enforced)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+          description: Retries with the same key replay the original result — never double-debit.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TransferRequest' }
+      responses:
+        '201':
+          description: Transfer accepted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TransferResponse' }
+        '403': { description: KYC_TIER_INSUFFICIENT / WATCHLIST_HOLD }
+        '422':
+          description: |
+            LIMIT_EXCEEDED (DAILY_OUTFLOW_LIMIT | NEW_DEVICE_24H_CAP | CASH_WEEKLY_CAP |
+            ATM_DAILY_CAP) · NAME_ENQUIRY_MISMATCH · INSUFFICIENT_FUNDS
+        '409': { description: IDEMPOTENCY_CONFLICT / IDEMPOTENCY_IN_PROGRESS }
+
+  /transfers/{reference}:
+    get:
+      tags: [Wallets]
+      summary: Real-time transfer status (drives TSQ-backed tracking UI)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: reference, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Current status + receipt when terminal
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TransferResponse' }
+
+  /transactions:
+    get:
+      tags: [Wallets]
+      summary: Itemized transaction history / receipts
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, default: 20 } }
+      responses:
+        '200':
+          description: Paginated transactions
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/TransactionItem' }
+                  nextCursor: { type: [string, 'null'] }
+
+  /bills/categories:
+    get:
+      tags: [Bills]
+      summary: Biller categories (airtime, data, electricity, cable, internet)
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Categories with billers }
+
+  /bills/validate-customer:
+    post:
+      tags: [Bills]
+      summary: Pre-vend customer validation (meter/smartcard/phone)
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Validation result + token consumed by /bills/vend
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BillCustomerValidationResponse' }
+
+  /bills/vend:
+    post:
+      tags: [Bills]
+      summary: Buy airtime/data or pay a bill (idempotent)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: Idempotency-Key, in: header, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BillVendRequest' }
+      responses:
+        '201': { description: Vend accepted (PENDING → COMPLETED via requery) }
+
+  /savings/goals:
+    get:
+      tags: [Savings]
+      summary: List savings goals with APY + progress
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Goals
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/SavingsGoalResponse' }
+    post:
+      tags: [Savings]
+      summary: Create a goal vault (auto-save schedule optional)
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SavingsGoalRequest' }
+      responses:
+        '201': { description: Goal created }
+
+  /cards:
+    get:
+      tags: [Cards]
+      summary: List cards with channel toggles and limits
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Cards
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/CardResponse' }
+    post:
+      tags: [Cards]
+      summary: Request a physical card (48h delivery or agent pickup code)
+      security: [{ bearerAuth: [] }]
+      responses:
+        '201': { description: Card requested }
+
+  /cards/{cardId}/channels:
+    patch:
+      tags: [Cards]
+      summary: Independent channel toggles + per-channel spend limits
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: cardId, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CardChannelUpdateRequest' }
+      responses:
+        '200': { description: Updated }
+
+  /cards/{cardId}/freeze:
+    post:
+      tags: [Cards]
+      summary: Instant freeze/block
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: cardId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Card frozen }
+
+  /businesses:
+    get:
+      tags: [Business]
+      summary: Businesses under the logged-in owner (multi-business)
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Business list }
+    post:
+      tags: [Business]
+      summary: Create a business account (CAC verification for POS agents)
+      security: [{ bearerAuth: [] }]
+      responses:
+        '201': { description: Business created }
+
+  /businesses/{businessId}/members:
+    get:
+      tags: [Business]
+      summary: Team members and roles
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: businessId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Members
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/BusinessMemberResponse' }
+    post:
+      tags: [Business]
+      summary: Invite a team member (ADMIN | BUSINESS_MANAGER | ACCOUNTANT | AUDITOR | CASHIER)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: businessId, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BusinessMemberRequest' }
+      responses:
+        '201': { description: Member invited }
+
+  /pos/terminals:
+    get:
+      tags: [POS]
+      summary: Terminal inventory (MINI_POS / SMART_POS by serial)
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Terminals
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/PosTerminalResponse' }
+
+  /pos/push-checkout:
+    post:
+      tags: [POS]
+      summary: Push a checkout to a paired terminal (merchantReference is idempotent)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: Idempotency-Key, in: header, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PosPushCheckoutRequest' }
+      responses:
+        '202': { description: Checkout pushed to terminal }
+
+  /pos/tickets:
+    post:
+      tags: [POS]
+      summary: Self-service terminal issue / swap request (48h SLA)
+      security: [{ bearerAuth: [] }]
+      responses:
+        '201': { description: Ticket opened }
+
+  /loans/offers:
+    get:
+      tags: [Loans]
+      summary: Cashflow-derived pre-qualified offers (POS inflow telemetry)
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Offers
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/LoanOfferResponse' }
+
+  /loans/applications:
+    post:
+      tags: [Loans]
+      summary: Apply in-app (48-hour decision SLA state machine)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: Idempotency-Key, in: header, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LoanApplicationRequest' }
+      responses:
+        '201': { description: Application submitted — status UNDERWRITING }
+
+  /disputes:
+    post:
+      tags: [Disputes]
+      summary: Log a dispute (120-day card window enforced)
+      description: |
+        Mistaken transfers to VALID recipients are routed to the merchant-contact
+        recall flow (WRONG_RECIPIENT_RECALL), not chargeback.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DisputeRequest' }
+      responses:
+        '201':
+          description: Dispute opened
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DisputeResponse' }
+
+  /webhooks/monnify:
+    post:
+      tags: [Internal]
+      summary: Monnify webhook ingress (HMAC-SHA512 + IP allowlist + idempotent inbox)
+      security: []
+      description: |
+        Verifies `monnify-signature` = HMAC-SHA512(clientSecret, rawBody) as 128
+        lowercase hex chars with constant-time comparison; source IP must be in
+        the allowlist (Live: 35.242.133.146). Responds 200 after verification and
+        processes asynchronously with ≤12 retries. Sandbox may be unsigned only
+        when ALLOW_UNSIGNED_SANDBOX_WEBHOOKS=true (never in production).
+      responses:
+        '200': { description: Accepted for processing }
+        '401': { description: WEBHOOK_SECURITY — bad signature or disallowed source IP }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  schemas:
+    KoboString:
+      type: string
+      pattern: '^[0-9]+$'
+      description: Integer kobo as a decimal string ("150000" = ₦1,500.00). NEVER a float.
+      examples: ['150000']
+
+    RegisterRequest:
+      type: object
+      required: [email, phoneE164, firstName, lastName, password]
+      properties:
+        email: { type: string, format: email }
+        phoneE164: { type: string, pattern: '^\+234[0-9]{10}$' }
+        firstName: { type: string }
+        lastName: { type: string }
+        password: { type: string, minLength: 10 }
+
+    VerifyOtpRequest:
+      type: object
+      required: [channel, purpose, code]
+      properties:
+        channel: { type: string, enum: [SMS, EMAIL] }
+        purpose: { type: string, enum: [REGISTER, LOGIN, DEVICE_PAIR, PIN_RESET, PASSWORD_RESET, TX_AUTH] }
+        code: { type: string, pattern: '^[0-9]{4,8}$' }
+
+    SetCredentialsRequest:
+      type: object
+      required: [username, password, transactionPin]
+      properties:
+        username: { type: string, minLength: 3 }
+        password: { type: string, minLength: 10 }
+        transactionPin: { type: string, pattern: '^[0-9]{4,6}$' }
+
+    LoginRequest:
+      type: object
+      required: [identifier, password, deviceFingerprint]
+      properties:
+        identifier: { type: string }
+        password: { type: string }
+        deviceFingerprint: { type: string, description: Hardware attestation digest }
+
+    LoginResponse:
+      type: object
+      properties:
+        accessToken: { type: string }
+        refreshToken: { type: string }
+        user: { $ref: '#/components/schemas/UserProfile' }
+        deviceBinding:
+          type: object
+          properties:
+            deviceId: { type: string }
+            newDeviceCapUntil: { type: [string, 'null'], format: date-time }
+
+    UserProfile:
+      type: object
+      properties:
+        id: { type: string }
+        email: { type: string }
+        phoneE164: { type: string }
+        firstName: { type: string }
+        lastName: { type: string }
+        kycTier: { type: string, enum: [TIER_0, TIER_1, TIER_2, TIER_3] }
+        kycStatus: { type: string }
+        referralCode: { type: string }
+
+    KycUpgradeRequest:
+      type: object
+      required: [targetTier, dateOfBirth]
+      properties:
+        targetTier: { type: string, enum: [TIER_1, TIER_2, TIER_3] }
+        bvn: { type: string, pattern: '^[0-9]{11}$' }
+        nin: { type: string, pattern: '^[0-9]{11}$' }
+        dateOfBirth: { type: string, format: date }
+        address:
+          type: object
+          required: [line1, city, state, lga]
+          properties:
+            line1: { type: string }
+            line2: { type: string }
+            city: { type: string }
+            state: { type: string }
+            lga: { type: string }
+        governmentIdType: { type: string, enum: [NIN_SLIP, INTL_PASSPORT, DRIVERS_LICENCE, PVC] }
+        governmentIdNumber: { type: string }
+        governmentIdExpiry: { type: string, format: date }
+        selfieDocumentKey: { type: string }
+        proofOfAddressDocumentKey: { type: string }
+        proofOfAddressDated: { type: string, format: date }
+
+    KycStatusResponse:
+      type: object
+      properties:
+        tier: { type: string, enum: [TIER_0, TIER_1, TIER_2, TIER_3] }
+        status: { type: string }
+        limits:
+          type: object
+          properties:
+            dailyOutflowLimitKobo: { $ref: '#/components/schemas/KoboString' }
+            maxBalanceKobo: { $ref: '#/components/schemas/KoboString' }
+            dailyOutflowUsedKobo: { $ref: '#/components/schemas/KoboString' }
+            balanceKobo: { $ref: '#/components/schemas/KoboString' }
+            remainingDailyKobo: { $ref: '#/components/schemas/KoboString' }
+            remainingBalanceHeadroomKobo: { type: [string, 'null'] }
+        requiredForNextTier:
+          type: array
+          items: { type: string }
+        watchlistHoldUntil: { type: [string, 'null'], format: date-time }
+
+    WalletResponse:
+      type: object
+      properties:
+        id: { type: string }
+        availableBalanceKobo: { $ref: '#/components/schemas/KoboString' }
+        ledgerBalanceKobo: { $ref: '#/components/schemas/KoboString' }
+        currency: { type: string, enum: [NGN] }
+        status: { type: string, enum: [ACTIVE, PND, FROZEN, CLOSED] }
+        virtualAccount:
+          type: object
+          properties:
+            accountNumber: { type: string }
+            bankName: { type: string }
+            accountName: { type: string }
+
+    NameEnquiryRequestDto:
+      type: object
+      required: [accountNumber, bankCode]
+      properties:
+        accountNumber: { type: string, pattern: '^[0-9]{10}$' }
+        bankCode: { type: string }
+
+    NameEnquiryResponse:
+      type: object
+      properties:
+        accountName: { type: string, description: Authoritative bank-record name }
+        bankCode: { type: string }
+        accountNumber: { type: string }
+        sessionRef: { type: string }
+
+    TransferRequest:
+      type: object
+      required: [walletId, amountKobo, destinationAccountNumber, destinationBankCode, destinationAccountName, narration]
+      properties:
+        walletId: { type: string }
+        amountKobo: { $ref: '#/components/schemas/KoboString' }
+        feeKobo: { $ref: '#/components/schemas/KoboString' }
+        destinationAccountNumber: { type: string }
+        destinationBankCode: { type: string }
+        destinationAccountName: { type: string, description: MUST equal the name-enquiry result }
+        narration: { type: string }
+        beneficiaryId: { type: string }
+        saveAsBeneficiary: { type: boolean }
+        cashChannel: { type: string, enum: [ATM, POS_CASHOUT, OTC_CHEQUE] }
+
+    TransferResponse:
+      type: object
+      properties:
+        transferId: { type: string }
+        reference: { type: string }
+        status: { type: string, enum: [PENDING, PENDING_AUTHORIZATION, PROCESSING, COMPLETED, FAILED, REVERSED, ON_HOLD] }
+        requiresAuthorization: { type: boolean }
+        authorizationRef: { type: string }
+        receipt: { $ref: '#/components/schemas/TransactionReceipt' }
+
+    TransactionReceipt:
+      type: object
+      properties:
+        reference: { type: string }
+        amountKobo: { $ref: '#/components/schemas/KoboString' }
+        feeKobo: { $ref: '#/components/schemas/KoboString' }
+        totalKobo: { $ref: '#/components/schemas/KoboString' }
+        recipientName: { type: string }
+        recipientAccount: { type: string }
+        recipientBank: { type: string }
+        status: { type: string }
+        completedAt: { type: [string, 'null'], format: date-time }
+        narration: { type: string }
+
+    TransactionItem:
+      type: object
+      properties:
+        id: { type: string }
+        reference: { type: string }
+        kind: { type: string }
+        direction: { type: string, enum: [DEBIT, CREDIT] }
+        amountKobo: { $ref: '#/components/schemas/KoboString' }
+        narration: { type: string }
+        status: { type: string }
+        counterparty: { type: string }
+        createdAt: { type: string, format: date-time }
+
+    BillVendRequest:
+      type: object
+      required: [billerCode, customerIdentifier, amountKobo]
+      properties:
+        billerCode: { type: string }
+        productCode: { type: string }
+        customerIdentifier: { type: string }
+        amountKobo: { $ref: '#/components/schemas/KoboString' }
+        validationToken: { type: string }
+
+    BillCustomerValidationResponse:
+      type: object
+      properties:
+        customerName: { type: string }
+        address: { type: string }
+        validationToken: { type: string }
+
+    SavingsGoalRequest:
+      type: object
+      required: [name, productCode, targetAmountKobo]
+      properties:
+        name: { type: string }
+        productCode: { type: string, enum: [FLEX, GOAL_30, GOAL_90, BUSINESS] }
+        targetAmountKobo: { $ref: '#/components/schemas/KoboString' }
+        goalDate: { type: string, format: date }
+        autoSaveAmountKobo: { $ref: '#/components/schemas/KoboString' }
+        autoSaveCron: { type: string }
+
+    SavingsGoalResponse:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        productCode: { type: string }
+        targetAmountKobo: { $ref: '#/components/schemas/KoboString' }
+        savedAmountKobo: { $ref: '#/components/schemas/KoboString' }
+        interestEarnedKobo: { $ref: '#/components/schemas/KoboString' }
+        apyBasisPoints: { type: integer }
+        status: { type: string }
+        progressBps: { type: integer }
+
+    CardResponse:
+      type: object
+      properties:
+        id: { type: string }
+        cardType: { type: string, enum: [PHYSICAL, VIRTUAL, EXPENSE] }
+        maskedPan: { type: string }
+        status: { type: string }
+        channels:
+          type: object
+          properties:
+            allowWeb: { type: boolean }
+            allowPos: { type: boolean }
+            allowAtm: { type: boolean }
+        limits:
+          type: object
+          properties:
+            dailySpendLimitKobo: { $ref: '#/components/schemas/KoboString' }
+            webSpendLimitKobo: { $ref: '#/components/schemas/KoboString' }
+            posSpendLimitKobo: { $ref: '#/components/schemas/KoboString' }
+            atmSpendLimitKobo: { $ref: '#/components/schemas/KoboString' }
+        delivery:
+          type: object
+          properties:
+            method: { type: string, enum: [HOME_DELIVERY, AGENT_PICKUP] }
+            pickupCode: { type: string }
+            etaHours: { type: integer }
+
+    CardChannelUpdateRequest:
+      type: object
+      properties:
+        allowWeb: { type: boolean }
+        allowPos: { type: boolean }
+        allowAtm: { type: boolean }
+        dailySpendLimitKobo: { $ref: '#/components/schemas/KoboString' }
+
+    BusinessMemberRequest:
+      type: object
+      required: [email, role]
+      properties:
+        email: { type: string }
+        role: { type: string, enum: [ADMIN, BUSINESS_MANAGER, ACCOUNTANT, AUDITOR, CASHIER] }
+        expenseCapKobo: { $ref: '#/components/schemas/KoboString' }
+
+    BusinessMemberResponse:
+      type: object
+      properties:
+        id: { type: string }
+        userId: { type: string }
+        email: { type: string }
+        role: { type: string }
+        permissions: { type: array, items: { type: string } }
+        expenseCapKobo: { type: [string, 'null'] }
+        status: { type: string }
+
+    PosPushCheckoutRequest:
+      type: object
+      required: [terminalSerial, merchantReference, amountKobo, type]
+      properties:
+        terminalSerial: { type: string }
+        merchantReference: { type: string, description: Client-generated, idempotent }
+        amountKobo: { $ref: '#/components/schemas/KoboString' }
+        type: { type: string, enum: [CARD_WITHDRAWAL, CARD_PURCHASE, PAY_WITH_TRANSFER] }
+        customerPhoneE164: { type: string }
+
+    PosTerminalResponse:
+      type: object
+      properties:
+        id: { type: string }
+        serialNumber: { type: string }
+        model: { type: string, enum: [MINI_POS, SMART_POS] }
+        status: { type: string }
+        businessName: { type: string }
+        feeSchedule:
+          type: object
+          properties:
+            percentFeeBps: { type: integer }
+            thresholdKobo: { $ref: '#/components/schemas/KoboString' }
+            flatFeeAboveKobo: { $ref: '#/components/schemas/KoboString' }
+        lastHeartbeatAt: { type: [string, 'null'], format: date-time }
+
+    LoanOfferResponse:
+      type: object
+      properties:
+        id: { type: string }
+        maxAmountKobo: { $ref: '#/components/schemas/KoboString' }
+        interestRateBps: { type: integer }
+        tenorDays: { type: integer }
+        eligibilityScore: { type: integer }
+        expiresAt: { type: string, format: date-time }
+        scoringFactors:
+          type: array
+          items:
+            type: object
+            properties:
+              factor: { type: string }
+              impactBps: { type: integer }
+              note: { type: string }
+
+    LoanApplicationRequest:
+      type: object
+      required: [loanOfferId, amountKobo, tenorDays, purpose]
+      properties:
+        loanOfferId: { type: string }
+        amountKobo: { $ref: '#/components/schemas/KoboString' }
+        tenorDays: { type: integer }
+        purpose: { type: string }
+
+    DisputeRequest:
+      type: object
+      required: [type, amountKobo, description]
+      properties:
+        type: { type: string, enum: [FAILED_WITHDRAWAL, DUPLICATE_DEBIT, FRAUDULENT_TX, POS_DECLINED, BILL_VEND_FAILURE, WRONG_RECIPIENT_RECALL] }
+        relatedReference: { type: string }
+        amountKobo: { $ref: '#/components/schemas/KoboString' }
+        description: { type: string }
+        evidenceDocumentKeys: { type: array, items: { type: string } }
+
+    DisputeResponse:
+      type: object
+      properties:
+        id: { type: string }
+        disputeNumber: { type: string }
+        type: { type: string }
+        status: { type: string }
+        slaDueAt: { type: string, format: date-time }
+        resolutionNote: { type: string }
